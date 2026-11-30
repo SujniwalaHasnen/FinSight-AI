@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.env
+.streamlit/secrets.toml
+data/processed/
+.env.*
+!.env.example
+*.db
+*.sqlite
+*.sqlite3
+*.py[cod]
+.venv/
+venv/
+uploads/
