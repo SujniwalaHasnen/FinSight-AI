@@ -50,11 +50,19 @@ def login_user(user_id: int, name: str, email: str):
 
 def logout_user():
     """Clear session state keys and log the user out completely."""
+    user_id = st.session_state.get("user_id")
     keys_to_clear = [
         "user_id", "user_name", "user_email", "processed_upload_key",
         "upload_result", "history_df", "unusual_transactions",
-        "chat_messages", "monthly_report_result", "pending_transaction"
+        "chat_messages", "monthly_report_result", "pending_transaction",
+        "normal_override_msg", "normal_limit_msg", "dismiss_normal_limit_setup"
     ]
+    if user_id is not None:
+        keys_to_clear.extend([
+            f"active_chat_session_{user_id}",
+            f"chat_history_selector_{user_id}",
+            f"_sync_chat_selector_{user_id}"
+        ])
     for key in keys_to_clear:
         if key in st.session_state:
             del st.session_state[key]

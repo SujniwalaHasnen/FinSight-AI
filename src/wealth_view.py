@@ -5,6 +5,11 @@ import pandas as pd
 import streamlit as st
 
 from database.transactions import add_transaction, get_transactions, delete_transaction
+from database.database import (
+    set_category_normal_limit,
+    get_category_normal_limits,
+    delete_category_normal_limit,
+)
 from src.budget_manager import (
     set_budget,
     get_budgets,
@@ -18,6 +23,11 @@ CATEGORIES = [
     "Food", "Other", "Transportation", "Social Life", "Household",
     "Apparel", "Education", "Salary", "Allowance", "Self-development",
     "Beauty", "Gift", "Petty cash"
+]
+
+EXPENSE_CATEGORIES = [
+    "Food", "Transportation", "Household", "Social Life", "Apparel",
+    "Education", "Self-development", "Beauty", "Gift", "Petty cash", "Other"
 ]
 
 
@@ -41,10 +51,11 @@ def render_wealth_management(user_id: int, user_name: str):
 
     st.markdown("<div style='margin-top: 15px;'></div>", unsafe_allow_html=True)
 
-    tab_view, tab_add, tab_budget, tab_delete = st.tabs([
+    tab_view, tab_add, tab_budget, tab_limits, tab_delete = st.tabs([
         "📋 View & Search Transactions",
         "➕ Add Transaction",
         "🎯 Monthly Budget Management",
+        "🛡️ Normal Expense Limits",
         "🗑️ Delete Transaction"
     ])
 
@@ -283,7 +294,102 @@ def render_wealth_management(user_id: int, user_name: str):
         else:
             st.info(f"No budgets configured for {month_name[view_month]} {view_year}. Use the form above to add a monthly category budget.")
 
-    # ================= TAB 4: DELETE TRANSACTION =================
+    # ================= TAB 4: PER-TRANSACTION NORMAL EXPENSE LIMITS =================
+    with tab_limits:
+        st.subheader("🛡️ Normal Expense Limits (Per-Transaction Screening)")
+        st.write(
+            "Define how much a single normal expense typically costs in each category (for example, **Food up to ₹500**). "
+            "Any expense **at or below** this limit will be treated as **Normal** and will never be flagged by Isolation Forest or statistical rules. "
+            "Expenses **above** your limit will be flagged under Unusual Transactions for your review."
+        )
+
+        limit_msg = st.session_state.pop("normal_limit_msg", None)
+        if limit_msg:
+            st.success(limit_msg)
+
+        current_limits = get_category_normal_limits(user_id)
+        if not current_limits:
+            st.info("👋 First-time setup: You haven't configured any per-transaction normal limits yet. Set your usual spending limits below (or leave categories unset to use automatic AI & IQR detection).")
+
+        col_l1, col_l2 = st.columns([1, 1], gap="large")
+
+        with col_l1:
+            st.markdown("#### Set / Update Normal Limit for a Category")
+            with st.form("set_normal_limit_form"):
+                nl_cat = st.selectbox("Expense Category", EXPENSE_CATEGORIES, key="nl_single_cat")
+                existing_val = current_limits.get(nl_cat, 500.0)
+                nl_amt = st.number_input(
+                    "Max Normal Amount per Transaction (₹)",
+                    min_value=1.0,
+                    value=float(existing_val),
+                    step=50.0,
+                    key="nl_single_amt"
+                )
+                save_nl = st.form_submit_button("Save Normal Limit", use_container_width=True, type="primary")
+
+            if save_nl:
+                try:
+                    set_category_normal_limit(user_id, nl_cat, nl_amt)
+                    st.session_state["normal_limit_msg"] = (
+                        f"Saved! {nl_cat} expenses up to ₹{nl_amt:,.2f} will always stay Normal; "
+                        f"expenses above ₹{nl_amt:,.2f} will be flagged as Unusual."
+                    )
+                    st.rerun()
+                except Exception as ex:
+                    st.error(f"Could not save limit: {ex}")
+
+            with st.expander("⚡ Quick Multi-Category Setup", expanded=not bool(current_limits)):
+                st.caption("Configure normal limits for multiple categories at once. Leave at 0 to keep automatic AI/IQR screening for that category.")
+                with st.form("bulk_normal_limits_form"):
+                    bulk_inputs = {}
+                    for b_cat in EXPENSE_CATEGORIES:
+                        bulk_inputs[b_cat] = st.number_input(
+                            f"{b_cat} (₹)",
+                            min_value=0.0,
+                            value=float(current_limits.get(b_cat, 0.0)),
+                            step=50.0,
+                            key=f"bulk_nl_{b_cat}"
+                        )
+                    save_bulk = st.form_submit_button("Save All Configured Limits", use_container_width=True)
+
+                if save_bulk:
+                    try:
+                        updated_count = 0
+                        for b_cat, b_val in bulk_inputs.items():
+                            if b_val > 0:
+                                set_category_normal_limit(user_id, b_cat, b_val)
+                                updated_count += 1
+                            elif b_cat in current_limits:
+                                delete_category_normal_limit(user_id, b_cat)
+                        st.session_state["normal_limit_msg"] = (
+                            f"Updated normal transaction limits ({updated_count} active category limit(s))."
+                        )
+                        st.rerun()
+                    except Exception as ex:
+                        st.error(f"Error saving bulk limits: {ex}")
+
+        with col_l2:
+            st.markdown("#### Active Category Limits")
+            if current_limits:
+                for cat_name, max_amt in current_limits.items():
+                    lc1, lc2, lc3 = st.columns([2, 2.2, 1.1])
+                    lc1.markdown(f"**{cat_name}**")
+                    lc2.write(f"Normal ≤ **₹{max_amt:,.2f}**")
+                    if lc3.button("Remove", key=f"remove_nl_{cat_name}", use_container_width=True):
+                        delete_category_normal_limit(user_id, cat_name)
+                        st.session_state["normal_limit_msg"] = (
+                            f"Removed custom normal limit for {cat_name}. Reverted to automatic AI/IQR screening."
+                        )
+                        st.rerun()
+                    st.markdown("<hr style='margin: 4px 0 8px 0; border-color: #E2E8F0;'>", unsafe_allow_html=True)
+            else:
+                st.info("No custom normal limits set yet. All categories are currently screened using Isolation Forest and statistical IQR rules.")
+
+            unset_cats = [c for c in EXPENSE_CATEGORIES if c not in current_limits]
+            if unset_cats:
+                st.caption("Using default AI (Isolation Forest) & IQR rules: " + ", ".join(unset_cats))
+
+    # ================= TAB 5: DELETE TRANSACTION =================
     with tab_delete:
         st.subheader("🗑️ Delete Transaction")
         if all_transactions:

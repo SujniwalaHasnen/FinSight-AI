@@ -1,4 +1,3 @@
-
 from datetime import datetime, date
 from database.database import get_connection
 
@@ -111,6 +110,36 @@ def delete_transaction(user_id, transaction_id):
 
         conn.commit()
 
+        return cursor.rowcount > 0
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        conn.close()
+
+
+# =====================================
+# 4. MARK TRANSACTION AS NORMAL
+# =====================================
+
+def set_transaction_normal_override(user_id, transaction_id, is_normal=True):
+    """Persistently mark or unmark an unusual transaction as Normal for the given user."""
+    conn = get_connection()
+
+    try:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(transactions)")}
+        if "Is_Normal_Override" not in columns:
+            conn.execute('ALTER TABLE transactions ADD COLUMN "Is_Normal_Override" INTEGER DEFAULT 0')
+
+        cursor = conn.execute("""
+            UPDATE transactions
+            SET Is_Normal_Override = ?
+            WHERE Id = ? AND User_id = ?
+        """, (1 if is_normal else 0, int(transaction_id), int(user_id)))
+
+        conn.commit()
         return cursor.rowcount > 0
 
     except Exception:

@@ -182,3 +182,141 @@ def test_pdf_report_generation_with_user_name_and_budget(test_db):
     assert isinstance(pdf_bytes, bytes)
     assert len(pdf_bytes) > 1000
     assert pdf_bytes.startswith(b"%PDF")
+
+
+def test_mark_unusual_transaction_as_normal_persists_across_logins(test_db):
+    """Marking an unusual transaction as Normal persists in SQLite across re-logins and reports."""
+    from ml.isolation_tree import Display_unusual_transactions
+
+    db.create_user("anom@example.com", "Anom User", "Pass12345")
+    db.create_user("other@example.com", "Other User", "Pass12345")
+    uid = db.get_user_id("anom@example.com", "Pass12345")
+    other_uid = db.get_user_id("other@example.com", "Pass12345")
+
+    # Add 11 normal food expenses and 1 huge unusual expense in Jan 2026
+    for day in range(1, 12):
+        tx.add_transaction(uid, "Expense", "Food", 100 + day * 10, datetime(2026, 1, day, 12, 0, 0))
+    unusual_id = tx.add_transaction(uid, "Expense", "Food", 9500.0, datetime(2026, 1, 20, 12, 0, 0), note="Big event")
+
+    # Before override: transaction must be flagged as unusual
+    _, unusual_before = Display_unusual_transactions(db.get_data(uid))
+    assert not unusual_before.empty
+    assert unusual_id in unusual_before["Id"].tolist()
+
+    # Another user must NOT be able to override this user's transaction
+    assert tx.set_transaction_normal_override(other_uid, unusual_id, True) is False
+
+    # User marks it as Normal
+    assert tx.set_transaction_normal_override(uid, unusual_id, True) is True
+
+    # Simulate fresh login (re-authenticate and reload from DB)
+    relogin_uid = db.get_user_id("anom@example.com", "Pass12345")
+    analysed_after, unusual_after = Display_unusual_transactions(db.get_data(relogin_uid))
+    assert unusual_id not in unusual_after["Id"].tolist() if not unusual_after.empty else True
+    row_status = analysed_after.loc[analysed_after["Id"] == unusual_id, "Anomaly_Status"].iloc[0]
+    assert row_status == "Normal (Reviewed)"
+
+    # Monthly summary / PDF data must also exclude it
+    summary = generate_monthly_summary(relogin_uid, 2026, 1)
+    assert summary["unusual_expenses"].empty or (unusual_id not in summary["unusual_expenses"]["Id"].tolist())
+
+    # Restoring flag puts it back into unusual transactions
+    assert tx.set_transaction_normal_override(relogin_uid, unusual_id, False) is True
+    _, unusual_restored = Display_unusual_transactions(db.get_data(relogin_uid))
+    assert unusual_id in unusual_restored["Id"].tolist()
+
+
+def test_category_normal_limits_override_isolation_forest_and_flag_above_limit(test_db):
+    """Per-category normal limits suppress <= limit anomalies (even from Isolation Forest) and flag > limit."""
+    from ml.isolation_tree import Display_unusual_transactions
+
+    db.create_user("limits@example.com", "Limits User", "Pass12345")
+    db.create_user("other2@example.com", "Other User 2", "Pass12345")
+    uid = db.get_user_id("limits@example.com", "Pass12345")
+    other_uid = db.get_user_id("other2@example.com", "Pass12345")
+
+    # Configure Food normal limit = ₹500 for user 1 only
+    db.set_category_normal_limit(uid, "Food", 500.0)
+    assert db.get_category_normal_limits(uid) == {"Food": 500.0}
+    assert db.get_category_normal_limits(other_uid) == {}
+
+    # Add Food transactions <= ₹500 (including odd hours & spread that Isolation Forest might normally flag)
+    within_ids = []
+    for i, amt in enumerate([50, 80, 120, 200, 350, 480, 500], start=1):
+        tid = tx.add_transaction(uid, "Expense", "Food", amt, datetime(2026, 2, i, (i * 3) % 24, 0, 0))
+        within_ids.append(tid)
+
+    # Add a Food transaction > ₹500
+    above_id = tx.add_transaction(uid, "Expense", "Food", 750.0, datetime(2026, 2, 15, 13, 0, 0), note="Buffet")
+
+    # Add an Income transaction (must never be flagged or affected by expense limits)
+    income_id = tx.add_transaction(uid, "Income", "Salary", 50000.0, datetime(2026, 2, 1, 9, 0, 0))
+
+    analysed, unusual = Display_unusual_transactions(db.get_data(uid))
+    unusual_ids = unusual["Id"].tolist() if not unusual.empty else []
+
+    # Every Food transaction <= ₹500 must NOT appear in unusual transactions
+    for tid in within_ids:
+        assert tid not in unusual_ids
+        assert analysed.loc[analysed["Id"] == tid, "Anomaly_Status"].iloc[0] == "Normal (Within Limit)"
+
+    # Food transaction > ₹500 MUST be flagged as unusual
+    assert above_id in unusual_ids
+    assert "User Limit" in unusual.loc[unusual["Id"] == above_id, "Detection_Method"].iloc[0]
+
+    # Income must remain Income - Not Evaluated
+    assert income_id not in unusual_ids
+    assert analysed.loc[analysed["Id"] == income_id, "Anomaly_Status"].iloc[0] == "Income - Not Evaluated"
+
+    # Removing the limit reverts category back to normal statistical/ML behavior
+    assert db.delete_category_normal_limit(uid, "Food") is True
+    assert db.get_category_normal_limits(uid) == {}
+
+
+def test_persistent_chat_sessions_and_history_across_logins(test_db):
+    """Chat sessions & messages persist in SQLite across logins with New Chat & history switching."""
+    db.create_user("chat1@example.com", "Chat User", "Pass12345")
+    db.create_user("chat2@example.com", "Other Chat User", "Pass12345")
+    uid1 = db.get_user_id("chat1@example.com", "Pass12345")
+    uid2 = db.get_user_id("chat2@example.com", "Pass12345")
+
+    # 1. Start first chat session and save messages
+    s1 = db.create_chat_session(uid1)
+    db.save_chat_message(uid1, s1, "user", "How much did I spend on Food?")
+    db.save_chat_message(uid1, s1, "assistant", "You spent ₹1,200.00 on Food.")
+
+    # 2. Start a second ("New Chat") session
+    s2 = db.create_chat_session(uid1)
+    db.save_chat_message(uid1, s2, "user", "Show unusual transactions")
+    db.save_chat_message(uid1, s2, "assistant", "No unusual transactions found.")
+
+    # Simulate user logging back in later
+    relogin_uid = db.get_user_id("chat1@example.com", "Pass12345")
+    sessions = db.get_chat_sessions(relogin_uid)
+    assert len(sessions) == 2
+    # Auto-titled from first user prompt
+    titles = {s["Id"]: s["Title"] for s in sessions}
+    assert titles[s1] == "How much did I spend on Food?"
+    assert titles[s2] == "Show unusual transactions"
+
+    # Both chats retain their exact messages
+    msgs_s1 = db.get_chat_messages(relogin_uid, s1)
+    msgs_s2 = db.get_chat_messages(relogin_uid, s2)
+    assert len(msgs_s1) == 2
+    assert msgs_s1[0]["role"] == "user"
+    assert msgs_s1[1]["content"] == "You spent ₹1,200.00 on Food."
+    assert len(msgs_s2) == 2
+
+    # User isolation: uid2 cannot see or delete uid1's chats
+    assert db.get_chat_sessions(uid2) == []
+    assert db.get_chat_messages(uid2, s1) == []
+    assert db.delete_chat_session(uid2, s1) is False
+
+    # Deleting s1 removes only s1
+    assert db.delete_chat_session(relogin_uid, s1) is True
+    remaining = db.get_chat_sessions(relogin_uid)
+    assert len(remaining) == 1
+    assert remaining[0]["Id"] == s2
+
+
+

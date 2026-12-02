@@ -1,7 +1,7 @@
 import pandas as pd
 from datetime import date
 from calendar import month_name
-from database.database import get_connection, get_data
+from database.database import get_connection, get_data, get_category_normal_limits
 from ml.isolation_tree import detect_transactions
 
 
@@ -29,7 +29,8 @@ def generate_monthly_summary(user_id, year, month):
     # Detector sees the complete accumulated SQLite history, not just the
     # latest upload or selected month. The report then selects the chosen month.
     history = get_data(user_id)
-    detected_history = detect_transactions(history)
+    normal_limits = get_category_normal_limits(user_id)
+    detected_history = detect_transactions(history, normal_limits=normal_limits)
     start = pd.Timestamp(year=year, month=month, day=1)
     end = start + pd.offsets.MonthBegin(1)
     df = detected_history[(detected_history["Date"] >= start) & (detected_history["Date"] < end)].copy() if not detected_history.empty else detected_history

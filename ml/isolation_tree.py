@@ -79,7 +79,7 @@ def _rule_detection(expenses):
     return result
 
 
-def detect_transactions(data, contamination=0.05):
+def detect_transactions(data, contamination=0.05, normal_limits=None):
     """Run both detectors on the complete SQLite history for one user."""
     X, df, expenses = build_features(data)
     df["Isolation_Forest_Unusual"] = False
@@ -89,6 +89,17 @@ def detect_transactions(data, contamination=0.05):
     df["Anomaly_Status"] = "Not Evaluated"
     if expenses.empty:
         return df
+
+    if normal_limits is None and "User_id" in df.columns:
+        unique_users = df["User_id"].dropna().unique()
+        if len(unique_users) == 1:
+            try:
+                from database.database import get_category_normal_limits
+                normal_limits = get_category_normal_limits(int(unique_users[0]))
+            except Exception:
+                normal_limits = {}
+    normal_limits = normal_limits or {}
+    limit_lookup = {str(k).strip().casefold(): float(v) for k, v in normal_limits.items() if v is not None}
 
     rules = _rule_detection(expenses)
     df.loc[rules.index, "Rule_Based_Unusual"] = rules["Rule_Based_Unusual"]
@@ -112,6 +123,46 @@ def detect_transactions(data, contamination=0.05):
     df.loc[df["Rule_Based_Unusual"], "Detection_Method"] = "Rule-based"
     df.loc[df["Isolation_Forest_Unusual"], "Detection_Method"] = df.loc[df["Isolation_Forest_Unusual"], "Detection_Method"].apply(
         lambda x: "Isolation Forest" if not x else x + " + Isolation Forest")
+
+    # Apply user-configured per-category normal transaction limits on expense rows.
+    # Transactions <= limit are guaranteed Normal even if Isolation Forest or IQR flags them.
+    # Transactions > limit are flagged as Unusual.
+    if limit_lookup:
+        for idx in expenses.index:
+            cat_name = str(df.loc[idx, "Category"]).strip()
+            cat_key = cat_name.casefold()
+            if cat_key in limit_lookup:
+                max_normal = limit_lookup[cat_key]
+                amt = float(df.loc[idx, "Amount"])
+                if amt <= max_normal:
+                    df.loc[idx, "Rule_Based_Unusual"] = False
+                    df.loc[idx, "Isolation_Forest_Unusual"] = False
+                    df.loc[idx, "Rule_Reason"] = ""
+                    df.loc[idx, "Detection_Method"] = ""
+                    df.loc[idx, "Anomaly_Status"] = "Normal (Within Limit)"
+                else:
+                    df.loc[idx, "Rule_Based_Unusual"] = True
+                    df.loc[idx, "Anomaly_Status"] = "Unusual"
+                    limit_note = f"Amount exceeds your normal {cat_name} limit (₹{max_normal:,.2f})"
+                    existing_reason = str(df.loc[idx, "Rule_Reason"] or "").strip()
+                    df.loc[idx, "Rule_Reason"] = (
+                        f"{existing_reason}; {limit_note}".strip("; ") if existing_reason else limit_note
+                    )
+                    if df.loc[idx, "Isolation_Forest_Unusual"]:
+                        df.loc[idx, "Detection_Method"] = "User Limit + Isolation Forest"
+                    elif existing_reason:
+                        df.loc[idx, "Detection_Method"] = "Rule-based + User Limit"
+                    else:
+                        df.loc[idx, "Detection_Method"] = "User Limit"
+
+    if "Is_Normal_Override" in df.columns:
+        normal_override = (
+            pd.to_numeric(df["Is_Normal_Override"], errors="coerce")
+            .fillna(0)
+            .astype(int)
+            .eq(1)
+        )
+        df.loc[normal_override & (~income), "Anomaly_Status"] = "Normal (Reviewed)"
     return df
 
 
@@ -124,12 +175,12 @@ def train_model(Data):
     return model, df, expense_df, X
 
 
-def Detect_unusual_transactions(Data):
-    return detect_transactions(Data)
+def Detect_unusual_transactions(Data, normal_limits=None):
+    return detect_transactions(Data, normal_limits=normal_limits)
 
 
-def Display_unusual_transactions(Data):
-    df = detect_transactions(Data)
+def Display_unusual_transactions(Data, normal_limits=None):
+    df = detect_transactions(Data, normal_limits=normal_limits)
     anomalies = df[df["Anomaly_Status"].eq("Unusual")].copy()
-    columns = [c for c in ["Date", "Category", "Amount", "Account", "Rule_Reason", "Isolation_Score", "Detection_Method", "Anomaly_Status"] if c in anomalies]
+    columns = [c for c in ["Id", "Date", "Category", "Amount", "Account", "Note", "Rule_Reason", "Isolation_Score", "Detection_Method", "Anomaly_Status"] if c in anomalies]
     return df, anomalies[columns].sort_values("Isolation_Score", na_position="last")
